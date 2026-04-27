@@ -1,0 +1,11 @@
+ticker,name,exchange,sector,active
+VHM,Vinhomes,HOSE,Real Estate,True
+VIC,Vingroup,HOSE,Conglomerate,True
+VNM,Vinamilk,HOSE,Consumer Staples,True
+HPG,Hoa Phat Group,HOSE,Materials,True
+VCB,Vietcombank,HOSE,Financials,True
+TCB,Techcombank,HOSE,Financials,True
+SSI,SSI Securities,HOSE,Financials,True
+FPT,FPT Corporation,HOSE,Technology,True
+MWG,Mobile World,HOSE,Consumer Discretionary,True
+MSN,Masan Group,HOSE,Consumer Staples,True

@@ -1,0 +1,706 @@
+"""Universe-level market regime features and audit reporting."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from cafefin.signals import load_universe_matrix
+from cafefin.universe import load_universe
+
+GUARDRAIL_REGIME_COLUMNS: tuple[str, ...] = (
+    "trend_up_20d",
+    "trend_up_60d",
+    "ew_above_ma_50",
+    "ew_above_ma_100",
+    "high_vol",
+    "extreme_vol",
+    "not_extreme_vol",
+    "breadth_regime_positive",
+    "liquidity_ok",
+    "high_liquidity",
+    "deep_drawdown",
+    "crisis_regime",
+)
+REGIME_BUCKET_COLUMNS: tuple[str, ...] = (
+    "trend_up_20d",
+    "trend_up_60d",
+    "ew_above_ma_50",
+    "high_vol",
+    "extreme_vol",
+    "not_extreme_vol",
+    "breadth_regime_positive",
+    "liquidity_ok",
+    "crisis_regime",
+)
+REGIME_FEATURE_COLUMNS: tuple[str, ...] = (
+    "date",
+    "ew_return",
+    "ew_ret_20d",
+    "ew_ret_60d",
+    "ew_price_index",
+    "trend_up_20d",
+    "trend_up_60d",
+    "ew_above_ma_50",
+    "ew_above_ma_100",
+    "ew_vol_20d",
+    "ew_vol_60d",
+    "vol_percentile_252",
+    "high_vol",
+    "extreme_vol",
+    "not_extreme_vol",
+    "breadth_positive_1d",
+    "breadth_positive_20d",
+    "breadth_above_ma_50",
+    "breadth_regime_positive",
+    "universe_liquidity",
+    "liquidity_z_60",
+    "liquidity_ok",
+    "high_liquidity",
+    "ew_drawdown",
+    "deep_drawdown",
+    "crisis_regime",
+)
+
+
+@dataclass(frozen=True)
+class RegimeAuditResult:
+    """Summary of regime-audit outputs."""
+
+    regime_features_path: Path
+    summary_path: Path
+    report_path: Path
+    volatility_figure_path: Path
+    breadth_figure_path: Path
+    liquidity_figure_path: Path
+
+
+def run_regime_audit_pipeline(
+    *,
+    root: str | Path = ".",
+    universe: str | Path,
+) -> RegimeAuditResult:
+    """Compute market regime features and write an audit report."""
+    root_path = Path(root)
+    features, context = _compute_regime_context(root=root_path, universe=universe)
+
+    processed_dir = root_path / "data" / "processed" / "universe"
+    outputs_tables = root_path / "outputs" / "tables"
+    outputs_figures = root_path / "outputs" / "figures"
+    outputs_reports = root_path / "outputs" / "reports"
+    processed_dir.mkdir(parents=True, exist_ok=True)
+    outputs_tables.mkdir(parents=True, exist_ok=True)
+    outputs_figures.mkdir(parents=True, exist_ok=True)
+    outputs_reports.mkdir(parents=True, exist_ok=True)
+
+    regime_features_path = processed_dir / "regime_features.csv"
+    summary_path = outputs_tables / "regime_summary.csv"
+    report_path = outputs_reports / "regime_audit.md"
+    volatility_figure_path = outputs_figures / "regime_volatility.png"
+    breadth_figure_path = outputs_figures / "regime_breadth.png"
+    liquidity_figure_path = outputs_figures / "regime_liquidity.png"
+
+    features.to_csv(regime_features_path, index=False)
+    summary = _build_regime_summary(features=features, context=context)
+    summary.to_csv(summary_path, index=False)
+    _plot_regime_volatility(
+        features=features,
+        output_path=volatility_figure_path,
+        root=root_path,
+    )
+    _plot_regime_breadth(
+        features=features,
+        output_path=breadth_figure_path,
+        root=root_path,
+    )
+    _plot_regime_liquidity(
+        features=features,
+        output_path=liquidity_figure_path,
+        root=root_path,
+    )
+    report_path.write_text(
+        build_regime_audit_report(
+            features=features,
+            summary=summary,
+            context=context,
+        )
+    )
+
+    return RegimeAuditResult(
+        regime_features_path=regime_features_path,
+        summary_path=summary_path,
+        report_path=report_path,
+        volatility_figure_path=volatility_figure_path,
+        breadth_figure_path=breadth_figure_path,
+        liquidity_figure_path=liquidity_figure_path,
+    )
+
+
+def load_or_compute_regime_features(
+    *,
+    root: str | Path = ".",
+    universe: str | Path,
+) -> pd.DataFrame:
+    """Load saved regime features or compute them if unavailable."""
+    root_path = Path(root)
+    path = root_path / "data" / "processed" / "universe" / "regime_features.csv"
+    if path.exists():
+        frame = pd.read_csv(path, parse_dates=["date"])
+        missing = set(REGIME_FEATURE_COLUMNS).difference(frame.columns)
+        if not missing:
+            return frame.sort_values("date", ignore_index=True)
+
+    features, _ = _compute_regime_context(root=root_path, universe=universe)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    features.to_csv(path, index=False)
+    return features
+
+
+def build_regime_audit_report(
+    *,
+    features: pd.DataFrame,
+    summary: pd.DataFrame,
+    context: dict[str, object],
+) -> str:
+    """Build the regime audit markdown report."""
+    if summary.empty:
+        return "\n".join(
+            [
+                "# Regime Audit Report",
+                "",
+                "Generated by cafeFin — Let the market steep while you sip.",
+                "",
+                "No usable regime data were available.",
+                "",
+            ]
+        )
+
+    row = summary.iloc[0]
+    latest_liquidity = _format_bool(row.get("latest_liquidity_ok"))
+    supportive = _format_supportive(row.get("latest_supportive_for_momentum"))
+    warnings = context.get("warnings", [])
+
+    lines = [
+        "# Regime Audit Report",
+        "",
+        "Generated by cafeFin — Let the market steep while you sip.",
+        "",
+        "This report summarizes market regime features inferred from the current universe price and volume data. It is a research diagnostic only and not investment advice.",
+        "",
+        "## Universe",
+        f"- Date range: {row['date_start']} to {row['date_end']}",
+        f"- Number of universe tickers: {int(row['n_universe_tickers'])}",
+        f"- Data provenance: {context.get('provenance', 'unknown')}",
+        "",
+        "## Answers",
+        f"- Fraction of days trend_up_20d: {row['fraction_trend_up_20d']:.1%}.",
+        f"- Fraction of days trend_up_60d: {row['fraction_trend_up_60d']:.1%}.",
+        f"- Fraction of days high_vol: {row['fraction_high_vol']:.1%}.",
+        f"- Fraction of days extreme_vol: {row['fraction_extreme_vol']:.1%}.",
+        f"- Fraction of days breadth_regime_positive: {row['fraction_breadth_regime_positive']:.1%}.",
+        (
+            f"- Fraction of days liquidity_ok: {row['fraction_liquidity_ok']:.1%}."
+            if not math.isnan(float(row["fraction_liquidity_ok"]))
+            else "- Fraction of days liquidity_ok: unavailable because volume-based liquidity data were missing."
+        ),
+        f"- Worst drawdown period: {row['worst_drawdown_start']} to {row['worst_drawdown_end']} with drawdown {row['worst_drawdown']:.4f}.",
+        (
+            "- Whether current/latest regime is supportive for momentum: "
+            f"{supportive} (trend_up_20d={_format_bool(row.get('latest_trend_up_20d'))}, "
+            f"breadth_regime_positive={_format_bool(row.get('latest_breadth_regime_positive'))}, "
+            f"not_extreme_vol={_format_bool(row.get('latest_not_extreme_vol'))}, "
+            f"liquidity_ok={latest_liquidity})."
+        ),
+        "",
+        "## Caveats",
+        "- Regime labels are descriptive features computed from the current universe only.",
+        "- Volatility percentile ranks use trailing history only, but regime thresholds still need out-of-sample validation.",
+        "- Liquidity uses close times volume as a simple proxy, not true traded value.",
+        "- This is research software, not investment advice.",
+    ]
+    if warnings:
+        lines.append("- Data-quality warnings:")
+        lines.extend(f"  - {warning}" for warning in warnings)
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _compute_regime_context(
+    *,
+    root: Path,
+    universe: str | Path,
+) -> tuple[pd.DataFrame, dict[str, object]]:
+    """Compute regime features and surrounding metadata from processed inputs."""
+    universe_frame = load_universe(universe)
+    active_tickers = tuple(
+        universe_frame.loc[universe_frame["active"], "ticker"].astype(str).tolist()
+    )
+    if len(active_tickers) < 2:
+        raise ValueError("Universe must contain at least two active tickers.")
+
+    adj_close = _load_active_matrix(root, "adj_close", active_tickers)
+    close_prices = _try_load_active_matrix(root, "close", active_tickers)
+    volume = _try_load_active_matrix(root, "volume", active_tickers)
+
+    metadata = _load_universe_metadata(root)
+    features, warnings = _build_regime_features(
+        adj_close=adj_close,
+        close_prices=close_prices,
+        volume=volume,
+    )
+    return (
+        features,
+        {
+            "n_universe_tickers": len(active_tickers),
+            "provenance": metadata.get("provenance", "unknown"),
+            "warnings": tuple(metadata.get("warnings", [])) + tuple(warnings),
+        },
+    )
+
+
+def _build_regime_features(
+    *,
+    adj_close: pd.DataFrame,
+    close_prices: pd.DataFrame | None,
+    volume: pd.DataFrame | None,
+) -> tuple[pd.DataFrame, tuple[str, ...]]:
+    """Build daily market regime features from active-universe matrices."""
+    prices = _prepare_matrix(adj_close)
+    close_matrix = _prepare_matrix(close_prices).reindex_like(prices) if close_prices is not None else None
+    volume_matrix = _prepare_matrix(volume).reindex_like(prices) if volume is not None else None
+    simple_returns = prices.pct_change()
+
+    features = pd.DataFrame(index=prices.index)
+    features["ew_return"] = simple_returns.mean(axis=1, skipna=True)
+    features["ew_ret_20d"] = _rolling_compound(features["ew_return"], window=20)
+    features["ew_ret_60d"] = _rolling_compound(features["ew_return"], window=60)
+    features["ew_price_index"] = (1.0 + features["ew_return"].fillna(0.0)).cumprod()
+    features["trend_up_20d"] = _boolean_where(
+        features["ew_ret_20d"] > 0.0,
+        features["ew_ret_20d"].notna(),
+    )
+    features["trend_up_60d"] = _boolean_where(
+        features["ew_ret_60d"] > 0.0,
+        features["ew_ret_60d"].notna(),
+    )
+    ma_50 = features["ew_price_index"].rolling(50, min_periods=50).mean()
+    ma_100 = features["ew_price_index"].rolling(100, min_periods=100).mean()
+    features["ew_above_ma_50"] = _boolean_where(
+        features["ew_price_index"] > ma_50,
+        ma_50.notna(),
+    )
+    features["ew_above_ma_100"] = _boolean_where(
+        features["ew_price_index"] > ma_100,
+        ma_100.notna(),
+    )
+
+    features["ew_vol_20d"] = (
+        features["ew_return"].rolling(20, min_periods=20).std(ddof=1)
+        * math.sqrt(252.0)
+    )
+    features["ew_vol_60d"] = (
+        features["ew_return"].rolling(60, min_periods=60).std(ddof=1)
+        * math.sqrt(252.0)
+    )
+    features["vol_percentile_252"] = _trailing_percentile_rank(
+        features["ew_vol_20d"],
+        window=252,
+    )
+    features["high_vol"] = _boolean_where(
+        features["vol_percentile_252"] >= 0.75,
+        features["vol_percentile_252"].notna(),
+    )
+    features["extreme_vol"] = _boolean_where(
+        features["vol_percentile_252"] >= 0.90,
+        features["vol_percentile_252"].notna(),
+    )
+    features["not_extreme_vol"] = _boolean_where(
+        features["vol_percentile_252"] < 0.90,
+        features["vol_percentile_252"].notna(),
+    )
+
+    ret_20d_by_name = prices.pct_change(20)
+    ma_50_prices = prices.rolling(50, min_periods=50).mean()
+    features["breadth_positive_1d"] = _cross_sectional_fraction(
+        simple_returns > 0.0,
+        simple_returns.notna(),
+    )
+    features["breadth_positive_20d"] = _cross_sectional_fraction(
+        ret_20d_by_name > 0.0,
+        ret_20d_by_name.notna(),
+    )
+    features["breadth_above_ma_50"] = _cross_sectional_fraction(
+        prices > ma_50_prices,
+        ma_50_prices.notna(),
+    )
+    features["breadth_regime_positive"] = _boolean_where(
+        features["breadth_positive_20d"] >= 0.50,
+        features["breadth_positive_20d"].notna(),
+    )
+
+    warnings: list[str] = []
+    if volume_matrix is None:
+        features["universe_liquidity"] = np.nan
+        features["liquidity_z_60"] = np.nan
+        features["liquidity_ok"] = pd.Series(pd.NA, index=features.index, dtype="boolean")
+        features["high_liquidity"] = pd.Series(pd.NA, index=features.index, dtype="boolean")
+        warnings.append(
+            "Liquidity features are unavailable because volume.csv is missing."
+        )
+    else:
+        liquidity_prices = close_matrix if close_matrix is not None else prices
+        if close_matrix is None:
+            warnings.append(
+                "close.csv was unavailable, so adj_close.csv was used as the liquidity price proxy."
+            )
+        universe_liquidity = (liquidity_prices * volume_matrix).sum(axis=1, skipna=True)
+        valid_liquidity = (liquidity_prices.notna() & volume_matrix.notna()).any(axis=1)
+        features["universe_liquidity"] = universe_liquidity.where(valid_liquidity)
+        log_liquidity = np.log(
+            features["universe_liquidity"].where(features["universe_liquidity"] > 0.0)
+        )
+        liquidity_mean = log_liquidity.rolling(60, min_periods=20).mean().shift(1)
+        liquidity_std = log_liquidity.rolling(60, min_periods=20).std(ddof=1).shift(1)
+        liquidity_z = (log_liquidity - liquidity_mean) / liquidity_std
+        liquidity_z = liquidity_z.replace([np.inf, -np.inf], np.nan)
+        features["liquidity_z_60"] = liquidity_z
+        features["liquidity_ok"] = _boolean_where(
+            features["liquidity_z_60"] >= -1.0,
+            features["liquidity_z_60"].notna(),
+        )
+        features["high_liquidity"] = _boolean_where(
+            features["liquidity_z_60"] >= 0.0,
+            features["liquidity_z_60"].notna(),
+        )
+
+    peaks = features["ew_price_index"].cummax()
+    features["ew_drawdown"] = features["ew_price_index"] / peaks - 1.0
+    features["deep_drawdown"] = _boolean_where(
+        features["ew_drawdown"] <= -0.15,
+        features["ew_drawdown"].notna(),
+    )
+    crisis_values = []
+    for extreme, drawdown in zip(
+        features["extreme_vol"].tolist(),
+        features["deep_drawdown"].tolist(),
+        strict=True,
+    ):
+        if extreme is True or drawdown is True:
+            crisis_values.append(True)
+        elif extreme is False or drawdown is False:
+            crisis_values.append(False)
+        else:
+            crisis_values.append(pd.NA)
+    features["crisis_regime"] = pd.Series(
+        crisis_values,
+        index=features.index,
+        dtype="boolean",
+    )
+
+    return (
+        features.reset_index()
+        .rename(columns={"index": "date"})
+        .loc[:, list(REGIME_FEATURE_COLUMNS)],
+        tuple(warnings),
+    )
+
+
+def _build_regime_summary(
+    *,
+    features: pd.DataFrame,
+    context: dict[str, object],
+) -> pd.DataFrame:
+    """Aggregate regime features into a one-row summary table."""
+    if features.empty:
+        return pd.DataFrame()
+
+    ordered = features.sort_values("date", ignore_index=True)
+    latest = ordered.iloc[-1]
+    worst_start, worst_end, worst_drawdown = _worst_drawdown_period(ordered)
+
+    row = {
+        "date_start": ordered.iloc[0]["date"],
+        "date_end": latest["date"],
+        "n_universe_tickers": int(context["n_universe_tickers"]),
+        "fraction_trend_up_20d": _fraction_true(ordered["trend_up_20d"]),
+        "fraction_trend_up_60d": _fraction_true(ordered["trend_up_60d"]),
+        "fraction_high_vol": _fraction_true(ordered["high_vol"]),
+        "fraction_extreme_vol": _fraction_true(ordered["extreme_vol"]),
+        "fraction_breadth_regime_positive": _fraction_true(
+            ordered["breadth_regime_positive"]
+        ),
+        "fraction_liquidity_ok": _fraction_true(ordered["liquidity_ok"]),
+        "worst_drawdown_start": worst_start,
+        "worst_drawdown_end": worst_end,
+        "worst_drawdown": worst_drawdown,
+        "latest_trend_up_20d": latest["trend_up_20d"],
+        "latest_trend_up_60d": latest["trend_up_60d"],
+        "latest_high_vol": latest["high_vol"],
+        "latest_extreme_vol": latest["extreme_vol"],
+        "latest_not_extreme_vol": latest["not_extreme_vol"],
+        "latest_breadth_regime_positive": latest["breadth_regime_positive"],
+        "latest_liquidity_ok": latest["liquidity_ok"],
+        "latest_supportive_for_momentum": _latest_supportive_for_momentum(latest),
+        "liquidity_available": bool(ordered["liquidity_z_60"].notna().any()),
+        "warnings": json.dumps(list(context.get("warnings", []))),
+    }
+    return pd.DataFrame([row])
+
+
+def _trailing_percentile_rank(series: pd.Series, window: int) -> pd.Series:
+    """Percentile rank of each observation against its prior trailing window."""
+    values = series.to_numpy(dtype="float64")
+    result = np.full(len(values), np.nan, dtype="float64")
+    for index, current in enumerate(values):
+        if math.isnan(current):
+            continue
+        history = values[max(0, index - window) : index]
+        history = history[~np.isnan(history)]
+        if len(history) == 0:
+            continue
+        result[index] = float((history <= current).mean())
+    return pd.Series(result, index=series.index, dtype="float64")
+
+
+def _rolling_compound(series: pd.Series, window: int) -> pd.Series:
+    """Compound simple returns over a rolling window."""
+    log_wealth = np.log1p(series)
+    return np.expm1(log_wealth.rolling(window, min_periods=window).sum())
+
+
+def _cross_sectional_fraction(mask: pd.DataFrame, valid: pd.DataFrame) -> pd.Series:
+    """Fraction of valid names where a boolean condition is true."""
+    numerator = mask.where(valid).sum(axis=1, skipna=True)
+    denominator = valid.sum(axis=1)
+    denominator = denominator.replace(0, np.nan)
+    return (numerator / denominator).astype("float64")
+
+
+def _boolean_where(condition: pd.Series, valid: pd.Series) -> pd.Series:
+    """Convert a condition into a nullable-boolean series using a validity mask."""
+    result = pd.Series(pd.NA, index=condition.index, dtype="boolean")
+    valid_index = valid.fillna(False)
+    result.loc[valid_index] = condition.loc[valid_index].astype(bool)
+    return result
+
+
+def _fraction_true(series: pd.Series) -> float:
+    """Mean of a nullable-boolean series, ignoring missing values."""
+    clean = series.map({True: 1.0, False: 0.0}).dropna()
+    if clean.empty:
+        return float("nan")
+    return float(clean.mean())
+
+
+def _latest_supportive_for_momentum(row: pd.Series) -> bool | None:
+    """Simple headline rule for whether the latest regime looks momentum-friendly."""
+    required = (
+        row.get("trend_up_20d"),
+        row.get("breadth_regime_positive"),
+        row.get("not_extreme_vol"),
+    )
+    if any(pd.isna(value) for value in required):
+        return None
+    return bool(required[0]) and bool(required[1]) and bool(required[2])
+
+
+def _worst_drawdown_period(features: pd.DataFrame) -> tuple[str, str, float]:
+    """Locate the peak-to-trough period of the worst drawdown."""
+    drawdown = features["ew_drawdown"].astype("float64")
+    if drawdown.dropna().empty:
+        date_value = pd.to_datetime(features.iloc[0]["date"]).strftime("%Y-%m-%d")
+        return date_value, date_value, float("nan")
+
+    trough_position = int(drawdown.idxmin())
+    price_index = features["ew_price_index"].astype("float64")
+    prior_slice = price_index.iloc[: trough_position + 1]
+    peak_position = int(prior_slice.idxmax())
+    return (
+        pd.to_datetime(features.iloc[peak_position]["date"]).strftime("%Y-%m-%d"),
+        pd.to_datetime(features.iloc[trough_position]["date"]).strftime("%Y-%m-%d"),
+        float(drawdown.iloc[trough_position]),
+    )
+
+
+def _plot_regime_volatility(
+    *,
+    features: pd.DataFrame,
+    output_path: Path,
+    root: Path,
+) -> None:
+    """Plot trailing market volatility and percentile ranks."""
+    _configure_matplotlib(root=root)
+    import matplotlib.pyplot as plt
+
+    figure, axes = plt.subplots(2, 1, figsize=(10, 7), sharex=True)
+    ordered = features.sort_values("date")
+    dates = pd.to_datetime(ordered["date"])
+
+    axes[0].plot(dates, ordered["ew_vol_20d"], label="ew_vol_20d")
+    axes[0].plot(dates, ordered["ew_vol_60d"], label="ew_vol_60d", alpha=0.7)
+    axes[0].set_title("Market Volatility")
+    axes[0].set_ylabel("Annualized volatility")
+    axes[0].legend(fontsize=8)
+
+    axes[1].plot(dates, ordered["vol_percentile_252"], label="vol_percentile_252")
+    axes[1].axhline(0.75, linestyle="--", color="tab:orange", linewidth=1.0)
+    axes[1].axhline(0.90, linestyle="--", color="tab:red", linewidth=1.0)
+    axes[1].set_ylabel("Percentile rank")
+    axes[1].set_ylim(-0.05, 1.05)
+    axes[1].legend(fontsize=8)
+
+    figure.autofmt_xdate()
+    figure.tight_layout()
+    figure.savefig(output_path, dpi=150)
+    plt.close(figure)
+
+
+def _plot_regime_breadth(
+    *,
+    features: pd.DataFrame,
+    output_path: Path,
+    root: Path,
+) -> None:
+    """Plot broad participation indicators across the universe."""
+    _configure_matplotlib(root=root)
+    import matplotlib.pyplot as plt
+
+    ordered = features.sort_values("date")
+    dates = pd.to_datetime(ordered["date"])
+    figure, axis = plt.subplots(figsize=(10, 5))
+    axis.plot(dates, ordered["breadth_positive_20d"], label="breadth_positive_20d")
+    axis.plot(dates, ordered["breadth_above_ma_50"], label="breadth_above_ma_50")
+    axis.axhline(0.50, linestyle="--", color="black", linewidth=1.0)
+    axis.set_title("Market Breadth")
+    axis.set_ylabel("Fraction of active names")
+    axis.set_ylim(-0.05, 1.05)
+    axis.legend(fontsize=8)
+    figure.autofmt_xdate()
+    figure.tight_layout()
+    figure.savefig(output_path, dpi=150)
+    plt.close(figure)
+
+
+def _plot_regime_liquidity(
+    *,
+    features: pd.DataFrame,
+    output_path: Path,
+    root: Path,
+) -> None:
+    """Plot universe liquidity context or an explicit unavailable message."""
+    _configure_matplotlib(root=root)
+    import matplotlib.pyplot as plt
+
+    ordered = features.sort_values("date")
+    dates = pd.to_datetime(ordered["date"])
+    figure, axes = plt.subplots(2, 1, figsize=(10, 7), sharex=True)
+
+    if ordered["universe_liquidity"].notna().any():
+        axes[0].plot(dates, ordered["universe_liquidity"], label="universe_liquidity")
+        axes[0].set_yscale("log")
+        axes[0].set_ylabel("Close x volume")
+        axes[0].legend(fontsize=8)
+
+        axes[1].plot(dates, ordered["liquidity_z_60"], label="liquidity_z_60")
+        axes[1].axhline(-1.0, linestyle="--", color="tab:red", linewidth=1.0)
+        axes[1].axhline(0.0, linestyle="--", color="tab:green", linewidth=1.0)
+        axes[1].set_ylabel("Z-score")
+        axes[1].legend(fontsize=8)
+    else:
+        for axis in axes:
+            axis.text(
+                0.5,
+                0.5,
+                "Liquidity data unavailable",
+                ha="center",
+                va="center",
+                transform=axis.transAxes,
+            )
+            axis.set_axis_off()
+
+    axes[0].set_title("Universe Liquidity")
+    figure.autofmt_xdate()
+    figure.tight_layout()
+    figure.savefig(output_path, dpi=150)
+    plt.close(figure)
+
+
+def _format_bool(value: object) -> str:
+    """Render booleans and missing values for report text."""
+    if pd.isna(value):
+        return "unavailable"
+    return "yes" if bool(value) else "no"
+
+
+def _format_supportive(value: object) -> str:
+    """Render the latest-supportive headline answer."""
+    if value is None or pd.isna(value):
+        return "inconclusive"
+    return "yes" if bool(value) else "no"
+
+
+def _load_active_matrix(
+    root: Path,
+    name: str,
+    active_tickers: tuple[str, ...],
+) -> pd.DataFrame:
+    """Load a universe matrix and keep only active tickers."""
+    frame = load_universe_matrix(root, name)
+    keep = ["date", *[ticker for ticker in active_tickers if ticker in frame.columns]]
+    if len(keep) < 3:
+        raise ValueError(
+            f"Universe matrix '{name}.csv' does not contain at least two active tickers."
+        )
+    return frame.loc[:, keep]
+
+
+def _try_load_active_matrix(
+    root: Path,
+    name: str,
+    active_tickers: tuple[str, ...],
+) -> pd.DataFrame | None:
+    """Load an optional universe matrix for active tickers."""
+    path = root / "data" / "processed" / "universe" / f"{name}.csv"
+    if not path.exists():
+        return None
+    return _load_active_matrix(root, name, active_tickers)
+
+
+def _prepare_matrix(frame: pd.DataFrame) -> pd.DataFrame:
+    """Index a wide universe matrix by date."""
+    indexed = frame.copy()
+    indexed["date"] = pd.to_datetime(indexed["date"])
+    indexed = indexed.sort_values("date", ignore_index=True).set_index("date")
+    return indexed.astype("float64")
+
+
+def _load_universe_metadata(root: Path) -> dict[str, object]:
+    """Load processed universe metadata if present."""
+    path = root / "data" / "processed" / "universe" / "metadata.json"
+    if not path.exists():
+        return {"provenance": "unknown", "warnings": []}
+    return json.loads(path.read_text())
+
+
+def _configure_matplotlib(*, root: Path) -> None:
+    """Configure a headless Matplotlib backend with repo-local cache."""
+    os.environ.setdefault("MPLCONFIGDIR", str(root / ".matplotlib"))
+    import matplotlib
+
+    matplotlib.use("Agg")
+
+
+__all__ = [
+    "GUARDRAIL_REGIME_COLUMNS",
+    "REGIME_BUCKET_COLUMNS",
+    "RegimeAuditResult",
+    "build_regime_audit_report",
+    "load_or_compute_regime_features",
+    "run_regime_audit_pipeline",
+]
