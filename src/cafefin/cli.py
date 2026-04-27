@@ -15,14 +15,20 @@ from cafefin.diagnostics import (
 )
 from cafefin.forecast import LatestForecastResult, run_latest_forecast_pipeline
 from cafefin.gap_study import GapStudyResult, run_gap_study_pipeline
-from cafefin.regime import RegimeAuditResult, run_regime_audit_pipeline
+from cafefin.regime import (
+    GUARDRAIL_REGIME_COLUMNS,
+    RegimeAuditResult,
+    run_regime_audit_pipeline,
+)
 from cafefin.signal_backtest import SignalBacktestResult, run_signal_backtest_pipeline
+from cafefin.signal_monitor import SignalMonitorResult, run_signal_monitor_pipeline
 from cafefin.signal_regime import SignalRegimeResult, run_signal_regime_pipeline
 from cafefin.signal_robustness import (
     SignalRobustnessResult,
     run_signal_robustness_pipeline,
 )
 from cafefin.signal_scan import SignalScanResult, run_signal_scan_pipeline
+from cafefin.signals import SIGNAL_NAMES
 from cafefin.spread_study import SpreadStudyResult, run_spread_study_pipeline
 from cafefin.universe import (
     UniverseFetchResult,
@@ -674,6 +680,91 @@ def signal_backtest(
     _echo_signal_backtest_summary(result)
 
 
+@app.command(
+    "signal-monitor",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": False},
+)
+def signal_monitor(
+    context: typer.Context,
+    universe: Path = typer.Option(
+        Path("configs/vn30_universe.csv"),
+        "--universe",
+        exists=True,
+        file_okay=True,
+        dir_okay=False,
+        readable=True,
+        resolve_path=True,
+        help="Universe CSV listing tickers and active flags.",
+    ),
+    signals: list[str] = typer.Option(
+        [],
+        "--signals",
+        help="Signal identifiers to monitor.",
+    ),
+    watchlist: list[str] = typer.Option(
+        [],
+        "--watchlist",
+        help="Optional ticker subset to include in the latest monitoring snapshot.",
+    ),
+    config: Path | None = typer.Option(
+        None,
+        "--config",
+        file_okay=True,
+        dir_okay=False,
+        readable=True,
+        resolve_path=True,
+        help="Optional YAML monitoring config with default signals, watchlist, and alert thresholds.",
+    ),
+    top_n: int = typer.Option(
+        5,
+        "--top-n",
+        min=1,
+        help="Top-rank cutoff used by default candidate logic.",
+    ),
+    output_date: str | None = typer.Option(
+        None,
+        "--output-date",
+        help="Optional monitoring snapshot date in YYYY-MM-DD format. Defaults to the latest available date.",
+    ),
+    require_guardrails: list[str] = typer.Option(
+        [],
+        "--require-guardrails",
+        help="Optional global guardrails that must pass for candidate labels.",
+    ),
+    root: Path = typer.Option(
+        Path("."),
+        "--root",
+        file_okay=False,
+        dir_okay=True,
+        writable=True,
+        resolve_path=True,
+        help="Project root containing processed universe data and receiving outputs/.",
+    ),
+) -> None:
+    """Build a latest monitoring snapshot from saved signals and regime features."""
+    parsed_signals, parsed_watchlist, parsed_guardrails = _parse_signal_monitor_args(
+        context=context,
+        signals=signals,
+        watchlist=watchlist,
+        require_guardrails=require_guardrails,
+    )
+    try:
+        result = run_signal_monitor_pipeline(
+            root=root,
+            universe=universe,
+            signals=parsed_signals,
+            watchlist=parsed_watchlist,
+            config=config,
+            top_n=top_n,
+            output_date=output_date,
+            require_guardrails=parsed_guardrails,
+        )
+    except (FileNotFoundError, ValueError) as error:
+        typer.echo(str(error))
+        raise typer.Exit(code=1) from error
+    _echo_signal_monitor_summary(result)
+
+
 @app.command("signal-regime")
 def signal_regime(
     universe: Path = typer.Option(
@@ -1025,6 +1116,17 @@ def _echo_signal_backtest_summary(result: SignalBacktestResult) -> None:
     typer.echo(f"Signal backtest report: {result.report_path}")
 
 
+def _echo_signal_monitor_summary(result: SignalMonitorResult) -> None:
+    """Print a concise summary of signal-monitor outputs."""
+    typer.echo(f"Signal monitor latest table: {result.table_path}")
+    typer.echo(f"Daily snapshot report: {result.report_path}")
+    typer.echo(f"Daily snapshot json: {result.json_path}")
+    typer.echo(f"Output date: {result.output_date:%Y-%m-%d}")
+    typer.echo(f"Signals monitored: {', '.join(result.signal_names)}")
+    typer.echo(f"Snapshot rows: {result.row_count}")
+    typer.echo(f"Flagged rows: {result.flagged_count}")
+
+
 def _echo_signal_regime_summary(result: SignalRegimeResult) -> None:
     """Print a concise summary of signal-regime outputs."""
     typer.echo(f"Signal regime performance table: {result.performance_path}")
@@ -1110,6 +1212,38 @@ def _parse_signal_backtest_args(
     if guardrails:
         return tuple(signals), tuple(guardrails + list(context.args))
     return tuple(signals + list(context.args)), tuple()
+
+
+def _parse_signal_monitor_args(
+    *,
+    context: typer.Context,
+    signals: list[str],
+    watchlist: list[str],
+    require_guardrails: list[str],
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Support one-shot signal, watchlist, and guardrail lists for signal-monitor."""
+    if not context.args:
+        return tuple(signals), tuple(watchlist), tuple(require_guardrails)
+
+    signal_extras: list[str] = []
+    watchlist_extras: list[str] = []
+    guardrail_extras: list[str] = []
+    known_signals = set(SIGNAL_NAMES)
+    known_guardrails = set(GUARDRAIL_REGIME_COLUMNS)
+
+    for value in context.args:
+        if value in known_signals:
+            signal_extras.append(value)
+        elif value in known_guardrails:
+            guardrail_extras.append(value)
+        else:
+            watchlist_extras.append(value)
+
+    return (
+        tuple(signals + signal_extras),
+        tuple(watchlist + watchlist_extras),
+        tuple(require_guardrails + guardrail_extras),
+    )
 
 
 def _parse_signal_robustness_args(

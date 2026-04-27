@@ -31,6 +31,7 @@ With the CLI you can:
 - build a Vietnam equity universe and evaluate ranking signals
 - run signal robustness sweeps across costs and portfolio settings
 - audit market regimes and test risk guardrails using only universe price and volume data
+- monitor research-backed signals for review candidates and warnings without generating trading instructions
 
 ## Installation
 
@@ -212,6 +213,23 @@ cafefin signal-robustness \
   --top-ns 2 3 5 \
   --cost-bps-grid 10 30 50 100
 ```
+
+### 9. Monitoring
+
+Build a latest monitoring snapshot that stays downstream of research and
+validation:
+
+```bash
+cafefin signal-monitor \
+  --universe configs/vn30_universe.csv \
+  --signals momentum_20d \
+  --watchlist VHM VIC FPT \
+  --config configs/monitoring.yaml
+```
+
+Monitoring consumes already-defined signals, regime features, and latest local
+data. It does not generate trading instructions or new alpha ideas. The output
+uses labels such as candidate, warning, research flag, and requires review.
 
 ## Regime and Risk Guardrails
 

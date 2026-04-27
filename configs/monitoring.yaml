@@ -1,0 +1,39 @@
+signals:
+  - momentum_20d
+
+watchlist:
+  - VHM
+  - VIC
+  - FPT
+
+alerts:
+  momentum_pullback:
+    enabled: true
+    min_signal_rank_pct: 0.30
+    min_momentum_20d: 0.05
+    max_1d_return: -0.04
+    max_1d_z: -1.5
+    require_price_above_ma50: true
+    require_guardrails:
+      - breadth_regime_positive
+      - liquidity_ok
+
+  trend_break:
+    enabled: true
+    require_prev_top_rank: true
+    price_below_ma50: true
+    ret_5d_below: -0.08
+
+  extended_momentum:
+    enabled: true
+    min_signal_rank_pct: 0.10
+    min_1d_return: 0.03
+    min_1d_z: 2.0
+    min_price_vs_ma50: 0.20
+
+  regime_warning:
+    enabled: true
+    fail_if:
+      - crisis_regime
+      - extreme_vol
+      - breadth_regime_positive

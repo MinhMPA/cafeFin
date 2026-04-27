@@ -15,6 +15,7 @@ from cafefin.forecast import LatestForecastResult
 from cafefin.gap_study import GapStudyResult
 from cafefin.regime import RegimeAuditResult
 from cafefin.signal_backtest import SignalBacktestResult
+from cafefin.signal_monitor import SignalMonitorResult
 from cafefin.signal_regime import SignalRegimeResult
 from cafefin.signal_robustness import SignalRobustnessResult
 from cafefin.signal_scan import SignalScanResult
@@ -43,6 +44,7 @@ def test_cli_help_lists_all_commands() -> None:
     assert "signal-robustness" in result.stdout
     assert "regime-audit" in result.stdout
     assert "signal-regime" in result.stdout
+    assert "signal-monitor" in result.stdout
 
 
 def test_universe_template_command_writes_summary(monkeypatch, tmp_path: Path) -> None:
@@ -351,6 +353,60 @@ def test_signal_regime_command_runs_pipeline_and_prints_summary(
     assert "Signal regime performance table" in result.stdout
     assert "Signal regime excess returns figure" in result.stdout
     assert "Signal regime report" in result.stdout
+
+
+def test_signal_monitor_command_runs_pipeline_and_prints_summary(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Signal-monitor should print the key output artifact paths."""
+    universe_path = tmp_path / "configs" / "vn30_universe.csv"
+    universe_path.parent.mkdir(parents=True, exist_ok=True)
+    universe_path.write_text(
+        "ticker,name,exchange,sector,active\nVHM,VHM,HOSE,Real Estate,1\nVIC,VIC,HOSE,Conglomerate,1\n"
+    )
+
+    def fake_pipeline(**_: object) -> SignalMonitorResult:
+        return SignalMonitorResult(
+            table_path=tmp_path / "outputs" / "tables" / "signal_monitor_latest.csv",
+            report_path=tmp_path / "outputs" / "reports" / "daily_snapshot.md",
+            json_path=tmp_path / "outputs" / "reports" / "daily_snapshot.json",
+            output_date=pd.Timestamp("2026-04-27"),
+            row_count=2,
+            flagged_count=1,
+            signal_names=("momentum_20d",),
+        )
+
+    monkeypatch.setattr("cafefin.cli.run_signal_monitor_pipeline", fake_pipeline)
+
+    result = runner.invoke(
+        app,
+        [
+            "signal-monitor",
+            "--universe",
+            str(universe_path),
+            "--signals",
+            "momentum_20d",
+            "--watchlist",
+            "VHM",
+            "VIC",
+            "--config",
+            str(tmp_path / "configs" / "monitoring.yaml"),
+            "--top-n",
+            "5",
+            "--output-date",
+            "2026-04-27",
+            "--require-guardrails",
+            "breadth_regime_positive",
+            "--root",
+            str(tmp_path),
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "Signal monitor latest table" in result.stdout
+    assert "Daily snapshot report" in result.stdout
+    assert "Daily snapshot json" in result.stdout
+    assert "Flagged rows: 1" in result.stdout
 
 
 def test_signal_robustness_command_runs_pipeline_and_prints_summary(

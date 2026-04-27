@@ -9,18 +9,49 @@ cafeFin while preserving the lowercase `cafefin` API convention.
 The codebase is organized around pipeline modules that read from `data/`,
 compute research artifacts, and write results to `outputs/`.
 
-Broad layers:
+Current implementation layout:
 
-- shared pair helpers: `cafefin._pair`
-- data access and normalization: `cafefin.data`, `cafefin.universe`
-- feature engineering: `cafefin.features`, `cafefin.signals`
-- analysis pipelines: diagnostics, forecasting, backtesting, studies, scans
-- CLI wiring: `cafefin.cli`
+- shared pair helpers
+  - `cafefin._pair`
+- Data
+  - `cafefin.data`
+  - `cafefin.universe`
+- Signals
+  - `cafefin.features` for pair features
+  - `cafefin.signals` for universe signal matrices
+- Research
+  - `cafefin.diagnostics`, `cafefin.forecast`, `cafefin.gap_study`,
+    `cafefin.spread_study`
+  - `cafefin.signal_scan`
+  - `cafefin.signal_regime`
+- Validation
+  - `cafefin.backtest`
+  - `cafefin.signal_backtest`
+  - `cafefin.signal_robustness`
+- Regime / Risk
+  - `cafefin.regime`
+  - optional guardrails consumed by `signal_backtest` and `signal_monitor`
+- Monitoring
+  - `cafefin.signal_monitor`
+- CLI wiring
+  - `cafefin.cli`
 
 Two usage modes:
 
 - pair-centric modules operate on a tuple of two tickers
 - universe-centric modules operate on an arbitrary universe CSV
+
+Some names in project discussions are conceptual labels rather than standalone
+modules today:
+
+- `guardrail-evaluate` maps to the guardrail checks embedded in
+  `cafefin.signal_backtest` and `cafefin.signal_monitor`
+- `signal-alert` maps to alert-label evaluation inside
+  `cafefin.signal_monitor`
+- `daily-report` maps to the monitoring outputs `daily_snapshot.md` and
+  `daily_snapshot.json`
+- `data-quality audit` maps to validation helpers, warnings, and metadata
+  emitted by the fetch and diagnostics layers
 
 ## Module Reference
 
@@ -234,7 +265,44 @@ Internal helpers:
 Developer note:
 
 - this module is the foundation for `signal_scan`, `signal_backtest`, and
-  `signal_robustness`
+  `signal_robustness`; `signal_monitor` also consumes these saved or computed
+  signal matrices downstream
+
+## `cafefin.regime`
+
+Purpose: universe-level regime feature construction, regime summaries, and
+guardrail source data.
+
+Important constants:
+
+- `GUARDRAIL_REGIME_COLUMNS`
+- `REGIME_BUCKET_COLUMNS`
+- `REGIME_FEATURE_COLUMNS`
+
+Classes:
+
+- `RegimeAuditResult`
+
+Public functions:
+
+- `run_regime_audit_pipeline(...)`
+- `load_or_compute_regime_features(root=".", universe=...)`
+- `build_regime_audit_report(...)`
+
+Internal helpers:
+
+- `_compute_regime_context(...)`
+- `_build_regime_features(...)`
+- `_build_regime_summary(...)`
+- `_plot_regime_volatility(...)`
+- `_plot_regime_breadth(...)`
+- `_plot_regime_liquidity(...)`
+- `_load_universe_metadata(root)`
+
+Developer note:
+
+- this module is the canonical source for saved regime features used by
+  `signal_backtest`, `signal_regime`, and `signal_monitor`
 
 ## `cafefin.diagnostics`
 
@@ -556,6 +624,9 @@ Internal helpers:
 - `_build_metric_row(...)`
 - `_empty_metric_row(signal, status)`
 - `_validate_requested_signals(signals)`
+- `_validate_requested_guardrails(guardrails)`
+- `_load_guardrail_features(...)`
+- `_evaluate_guardrails(...)`
 - `_load_requested_signal_matrices(...)`
 - `_filter_date_range(frame, start_date, end_date)`
 - `_load_universe_metadata(root)`
@@ -576,6 +647,76 @@ Developer note:
 
 - `output_dir` exists to support sweep-style workflows without overwriting the
   standard `signal_backtest` artifact set
+- this is where the current guardrail-evaluation responsibility lives for
+  validation runs
+
+## `cafefin.signal_monitor`
+
+Purpose: downstream monitoring over saved signals, regime features, and latest
+universe data.
+
+Classes:
+
+- `SignalMonitorResult`
+
+Public functions:
+
+- `run_signal_monitor_pipeline(...)`
+- `build_signal_monitor_report(...)`
+
+Internal helpers:
+
+- `_build_signal_monitor_payload(...)`
+- `_build_signal_snapshot_rows(...)`
+- `_evaluate_alerts(...)`
+- `_load_signal_matrices(...)`
+- `_load_monitor_config(config)`
+- `_resolve_requested_signals(signals, config)`
+- `_resolve_watchlist(...)`
+- `_validate_requested_guardrails(guardrails)`
+- `_load_aligned_regime_features(...)`
+- `_resolve_snapshot_date(...)`
+- `_rolling_zscore(...)`
+- `_volume_zscore(...)`
+- `_evaluate_guardrails(...)`
+- `_passes_feature_constraint(...)`
+
+Developer note:
+
+- this module is intentionally downstream-only: it consumes existing signals and
+  regime features, produces candidate/warning labels, and does not invent new
+  alpha or trading instructions
+
+## `cafefin.signal_regime`
+
+Purpose: compare one signal's backtest behavior across saved market-regime
+states.
+
+Classes:
+
+- `SignalRegimeResult`
+
+Public functions:
+
+- `run_signal_regime_pipeline(...)`
+- `build_signal_regime_report(...)`
+
+Internal helpers:
+
+- `_build_regime_performance(...)`
+- `_build_performance_row(...)`
+- `_compare_regime_answer(...)`
+- `_trend_down_answer(...)`
+- `_high_vol_answer(...)`
+- `_useful_guardrails(...)`
+- `_build_run_id(...)`
+- `_plot_signal_regime_excess_returns(...)`
+
+Developer note:
+
+- this module sits in the research layer, but it reuses `signal_backtest`
+  accounting and `regime` features rather than defining separate portfolio or
+  regime logic
 
 ## `cafefin.signal_robustness`
 
@@ -624,6 +765,7 @@ Public command functions:
 
 - `universe_template(...)`
 - `fetch_universe(...)`
+- `regime_audit(...)`
 - `fetch(...)`
 - `diagnose(...)`
 - `backtest(...)`
@@ -632,6 +774,8 @@ Public command functions:
 - `spread_study(...)`
 - `signal_scan(...)`
 - `signal_backtest(...)`
+- `signal_monitor(...)`
+- `signal_regime(...)`
 - `signal_robustness(...)`
 
 CLI summary helpers:
@@ -639,6 +783,7 @@ CLI summary helpers:
 - `_echo_fetch_summary(result)`
 - `_echo_universe_template_summary(result)`
 - `_echo_fetch_universe_summary(result)`
+- `_echo_regime_audit_summary(result)`
 - `_echo_diagnostics_summary(result)`
 - `_echo_backtest_summary(result)`
 - `_echo_latest_forecast_summary(result)`
@@ -646,6 +791,8 @@ CLI summary helpers:
 - `_echo_spread_study_summary(result)`
 - `_echo_signal_scan_summary(result)`
 - `_echo_signal_backtest_summary(result)`
+- `_echo_signal_monitor_summary(result)`
+- `_echo_signal_regime_summary(result)`
 - `_echo_signal_robustness_summary(result)`
 
 Argument parsing helpers:
@@ -653,6 +800,8 @@ Argument parsing helpers:
 - `_parse_horizon_args(horizons, extras)`
 - `_parse_signal_scan_args(context, signals, horizons)`
 - `_parse_signal_list_args(context, signals)`
+- `_parse_signal_backtest_args(context, signals, guardrails)`
+- `_parse_signal_monitor_args(context, signals, watchlist, require_guardrails)`
 - `_parse_signal_robustness_args(context, signals, rebalances, top_ns, cost_bps_grid)`
 - `_partition_signal_robustness_numeric_extras(numeric_extras, base_rebalance, base_top_n)`
 

@@ -26,6 +26,44 @@ For stable automation, prefer:
 
 Do not rely on underscore-prefixed helpers for long-term compatibility.
 
+## Workflow Layout
+
+The current codebase is easiest to navigate as six workflow layers:
+
+- Data
+  - `cafefin universe-template`
+  - `cafefin fetch-universe`
+  - pair `cafefin fetch`
+  - data-quality validation and metadata warnings inside the fetch/diagnostics pipelines
+- Signals
+  - `cafefin.signals`
+  - built-in universe signals such as `momentum_5d`, `momentum_20d`,
+    `reversal_1d`, `gap_z`, `volume_z`, and `vol_adjusted_momentum_5d`
+- Research
+  - `cafefin signal-scan`
+  - `cafefin signal-regime`
+- Validation
+  - `cafefin signal-backtest`
+  - `cafefin signal-robustness`
+  - guardrail evaluation inside `signal-backtest`
+- Regime / Risk
+  - `cafefin regime-audit`
+  - saved regime features and optional guardrails
+- Monitoring
+  - `cafefin signal-monitor`
+  - alert labeling inside the monitoring pipeline
+  - daily snapshot outputs such as `daily_snapshot.md` and `daily_snapshot.json`
+
+Some labels in the project vocabulary are conceptual rather than standalone CLI
+commands today:
+
+- `guardrail-evaluate` currently means the guardrail checks embedded in
+  `signal-backtest` and `signal-monitor`
+- `signal-alert` currently means the alert-label logic inside
+  `cafefin.signal_monitor`
+- `daily-report` currently means the monitoring outputs
+  `outputs/reports/daily_snapshot.md` and `outputs/reports/daily_snapshot.json`
+
 ## CLI Reference
 
 ### `cafefin universe-template`
@@ -57,6 +95,23 @@ Main outputs:
 - `data/raw/universe_<source>/prices.csv`
 - `data/processed/universe/*.csv`
 - processed universe metadata JSON
+
+### `cafefin regime-audit`
+
+Purpose: compute and audit universe-level regime features from local universe
+price and volume data.
+
+Key options:
+
+- `--universe`
+- `--root`
+
+Main outputs:
+
+- `data/processed/universe/regime_features.csv`
+- `outputs/tables/regime_summary.csv`
+- `outputs/reports/regime_audit.md`
+- regime volatility, breadth, and liquidity figures
 
 ### `cafefin fetch`
 
@@ -214,6 +269,7 @@ Key options:
 - `--min-names`
 - `--benchmark`
 - `--long-only`
+- `--guardrails`
 - `--root`
 
 Main outputs:
@@ -222,6 +278,58 @@ Main outputs:
 - `outputs/tables/signal_backtest_rebalances.csv`
 - `outputs/tables/signal_backtest_metrics.csv`
 - `outputs/reports/signal_backtest.md`
+
+### `cafefin signal-monitor`
+
+Purpose: build a downstream monitoring snapshot from saved signals, saved or
+computed regime features, and the latest local universe data.
+
+Key options:
+
+- `--universe`
+- `--signals`
+- `--watchlist`
+- `--config`
+- `--top-n`
+- `--output-date`
+- `--require-guardrails`
+- `--root`
+
+Main outputs:
+
+- `outputs/tables/signal_monitor_latest.csv`
+- `outputs/reports/daily_snapshot.md`
+- `outputs/reports/daily_snapshot.json`
+
+Monitoring notes:
+
+- this workflow produces diagnostic labels such as candidate, warning, research
+  flag, and requires review
+- it does not issue buy, sell, or DCA instructions
+- `--config` accepts a YAML file such as `configs/monitoring.yaml`
+
+### `cafefin signal-regime`
+
+Purpose: evaluate one signal backtest conditional on saved market regimes.
+
+Key options:
+
+- `--universe`
+- `--signal`
+- `--rebalance`
+- `--top-n`
+- `--cost-bps`
+- `--start-date`, `--end-date`
+- `--min-names`
+- `--benchmark`
+- `--long-only`
+- `--root`
+
+Main outputs:
+
+- `outputs/tables/signal_regime_performance.csv`
+- `outputs/reports/signal_regime.md`
+- `outputs/figures/signal_regime_excess_returns.png`
 
 ### `cafefin signal-robustness`
 
@@ -414,6 +522,20 @@ Important inputs:
 
 Returns: `SignalGenerationResult`
 
+### `run_regime_audit_pipeline(...) -> RegimeAuditResult`
+
+Module: `cafefin.regime`
+
+Purpose: compute market regime features, persist them, and write a regime audit
+report.
+
+Important inputs:
+
+- `root`
+- `universe`
+
+Returns: `RegimeAuditResult`
+
 ### `run_signal_scan_pipeline(...) -> SignalScanResult`
 
 Module: `cafefin.signal_scan`
@@ -449,9 +571,50 @@ Important inputs:
 - `min_names`
 - `benchmark`
 - `long_only`
+- `guardrails`
 - `output_dir`
 
 Returns: `SignalBacktestResult`
+
+### `run_signal_monitor_pipeline(...) -> SignalMonitorResult`
+
+Module: `cafefin.signal_monitor`
+
+Purpose: build a latest per-ticker monitoring snapshot over configured signals.
+
+Important inputs:
+
+- `root`
+- `universe`
+- `signals`
+- `watchlist`
+- `config`
+- `top_n`
+- `output_date`
+- `require_guardrails`
+
+Returns: `SignalMonitorResult`
+
+### `run_signal_regime_pipeline(...) -> SignalRegimeResult`
+
+Module: `cafefin.signal_regime`
+
+Purpose: compare one signal's backtest behavior across saved market regimes.
+
+Important inputs:
+
+- `root`
+- `universe`
+- `signal`
+- `rebalance`
+- `top_n`
+- `cost_bps`
+- `start_date`, `end_date`
+- `min_names`
+- `benchmark`
+- `long_only`
+
+Returns: `SignalRegimeResult`
 
 ### `run_signal_robustness_pipeline(...) -> SignalRobustnessResult`
 
@@ -603,6 +766,17 @@ Fields:
 - `row_count`
 - `signal_count`
 
+### `RegimeAuditResult`
+
+Fields:
+
+- `regime_features_path`
+- `summary_path`
+- `report_path`
+- `volatility_figure_path`
+- `breadth_figure_path`
+- `liquidity_figure_path`
+
 ### `SignalScanResult`
 
 Fields:
@@ -627,6 +801,26 @@ Fields:
 - `cumulative_returns_figure_path`
 - `drawdowns_figure_path`
 - `turnover_figure_path`
+
+### `SignalMonitorResult`
+
+Fields:
+
+- `table_path`
+- `report_path`
+- `json_path`
+- `output_date`
+- `row_count`
+- `flagged_count`
+- `signal_names`
+
+### `SignalRegimeResult`
+
+Fields:
+
+- `performance_path`
+- `report_path`
+- `excess_returns_figure_path`
 
 ### `SignalRobustnessResult`
 
